@@ -293,23 +293,31 @@ def main() -> int:
     if not args.skip_pipeline:
         pushed = sessions[0]["ID"]
 
-        def auto_run() -> Any:
-            # nobody launched anything yet: the auto-run job starts QC when a study is archived.
-            # Wait for every study it started (the seeded ones too), so the cohort launch below
-            # is a clean second run and not a race with the first.
-            started = auto_launched("scoutoss-qc-session")
-            if pushed not in started or not all(qc_assessor(exp) for exp in started):
-                return None
-            return started
+        qc = "scoutoss-qc-session"
 
-        started = wait("auto-run", auto_run, time.time() + args.pipeline_timeout, every=5)
+        def auto_ran() -> Any:
+            # nobody launched anything yet: the auto-run job starts QC when a study is archived
+            return pushed in auto_launched(qc) and qc_assessor(pushed)
+
+        ran = wait("auto-run", auto_ran, time.time() + args.pipeline_timeout, every=5)
+
+        def others_pending() -> list[str]:
+            # Other studies auto-run started (the seeded ones) should be done before the cohort
+            # launch below, so that it is a clean second run and not a race with the first.
+            # Only studies still in XNAT count: a record of a deleted study can never finish.
+            rows = xnat("/data/experiments?format=json&columns=ID")["ResultSet"]["Result"]
+            in_xnat = {r["ID"] for r in rows}
+            return [e for e in auto_launched(qc) if e in in_xnat and not qc_assessor(e)]
+
+        # bounded: an old launch that never produced a result is reported, not waited for
+        settled = ran and wait("auto-run-others", lambda: not others_pending(), time.time() + 90, 5)
         step(
             "auto-run",
-            bool(started),
+            bool(ran),
             experiment=pushed,
-            sessions=len(started or []),
-            **({} if started else {"launched": auto_launched("scoutoss-qc-session")}),
-            **({} if started else pipeline_diagnostics()),
+            sessions=len(auto_launched(qc)),
+            still_running=[] if settled or not ran else others_pending(),
+            **({} if ran else pipeline_diagnostics()),
         )
 
         target = client.post(
