@@ -14,6 +14,8 @@ from typing import Any
 OUT = Path(__file__).resolve().parent.parent / "dashboards" / "scoutoss.ndjson"
 VERSION = "2.19.3"
 STUDIES = "scoutoss-studies"
+CLINICAL = "scoutoss-clinical"
+DIAGNOSES = "event_type:diagnosis"  # one clinical_events document per coded diagnosis
 
 INDEX_PATTERNS = [
     ("scoutoss-studies", "dicom_studies", "study_date"),
@@ -43,7 +45,15 @@ def index_ref(pattern: str = STUDIES) -> list[dict[str, str]]:
     ]
 
 
-def vis(vis_id: str, title: str, state: dict[str, Any], description: str = "") -> dict[str, Any]:
+def vis(
+    vis_id: str,
+    title: str,
+    state: dict[str, Any],
+    description: str = "",
+    *,
+    pattern: str = STUDIES,
+    query: str = "",
+) -> dict[str, Any]:
     state = {"title": title, **state}
     return {
         "id": vis_id,
@@ -54,9 +64,9 @@ def vis(vis_id: str, title: str, state: dict[str, Any], description: str = "") -
             "visState": json.dumps(state),
             "uiStateJSON": "{}",
             "version": 1,
-            "kibanaSavedObjectMeta": {"searchSourceJSON": source()},
+            "kibanaSavedObjectMeta": {"searchSourceJSON": source(query=query)},
         },
-        "references": index_ref(),
+        "references": index_ref(pattern),
         "migrationVersion": {"visualization": "7.10.0"},
     }
 
@@ -232,11 +242,114 @@ VISUALIZATIONS = [
             },
         },
     ),
+    # Diagnoses come from the HL7 feed (clinical_events), not from the images. These panels
+    # follow the dashboard's time range and patient filters, but a filter on an imaging-only
+    # field (modality, body part) matches no clinical document and empties them.
+    vis(
+        "scoutoss-vis-diagnosis",
+        "Patients by diagnosis (EHR feed)",
+        bar(
+            {
+                "type": "terms",
+                "params": {
+                    "field": "diagnosis_category",
+                    "size": 25,
+                    "order": "desc",
+                    "orderBy": "1",
+                    "customLabel": "Diagnosis",
+                },
+            },
+            UNIQUE_PATIENTS,
+            "Patients",
+        ),
+        pattern=CLINICAL,
+        query=DIAGNOSES,
+    ),
+    vis(
+        "scoutoss-vis-diagnosis-codes",
+        "Diagnosis codes (ICD-10)",
+        {
+            "type": "table",
+            "aggs": [
+                {"id": "1", "enabled": True, "schema": "metric", **UNIQUE_PATIENTS},
+                {
+                    "id": "2",
+                    "enabled": True,
+                    "schema": "bucket",
+                    "type": "terms",
+                    "params": {
+                        "field": "diagnosis_code",
+                        "size": 50,
+                        "order": "desc",
+                        "orderBy": "1",
+                        "customLabel": "Code",
+                    },
+                },
+                {
+                    "id": "3",
+                    "enabled": True,
+                    "schema": "bucket",
+                    "type": "terms",
+                    "params": {
+                        "field": "diagnosis_category",
+                        "size": 3,
+                        "order": "desc",
+                        "orderBy": "1",
+                        "missingBucket": True,
+                        "missingBucketLabel": "(no category)",
+                        "customLabel": "Category",
+                    },
+                },
+            ],
+            "params": {
+                "perPage": 10,
+                "showPartialRows": False,
+                "showMetricsAtAllLevels": False,
+                "showTotal": False,
+                "totalFunc": "sum",
+                "percentageCol": "",
+            },
+        },
+        pattern=CLINICAL,
+        query=DIAGNOSES,
+    ),
 ]
 
-SAVED_SEARCHES = [
-    ("scoutoss-search-all", "All studies", ""),
-    ("scoutoss-search-ct-chest", "CT chest studies", "modalities:CT and body_parts:CHEST"),
+STUDY_COLUMNS = [
+    "patient_pseudonym",
+    "study_date",
+    "modalities",
+    "body_parts",
+    "patient_age",
+    "patient_sex",
+    "study_description",
+]
+DIAGNOSIS_COLUMNS = [
+    "patient_pseudonym",
+    "event_date",
+    "diagnosis_code",
+    "diagnosis_text",
+    "diagnosis_category",
+]
+
+SAVED_SEARCHES = [  # (id, title, query, index pattern, columns, time field)
+    ("scoutoss-search-all", "All studies", "", STUDIES, STUDY_COLUMNS, "study_date"),
+    (
+        "scoutoss-search-ct-chest",
+        "CT chest studies",
+        "modalities:CT and body_parts:CHEST",
+        STUDIES,
+        STUDY_COLUMNS,
+        "study_date",
+    ),
+    (
+        "scoutoss-search-diagnoses",
+        "Diagnoses by patient (EHR feed)",
+        DIAGNOSES,
+        CLINICAL,
+        DIAGNOSIS_COLUMNS,
+        "event_date",
+    ),
 ]
 
 SAVED_QUERIES = [
@@ -263,7 +376,7 @@ def objects() -> list[dict[str, Any]]:
             }
         )
     out.extend(VISUALIZATIONS)
-    for sid, title, query in SAVED_SEARCHES:
+    for sid, title, query, pattern, columns, time_field in SAVED_SEARCHES:
         out.append(
             {
                 "id": sid,
@@ -272,20 +385,12 @@ def objects() -> list[dict[str, Any]]:
                     "title": title,
                     "description": "",
                     "hits": 0,
-                    "columns": [
-                        "patient_pseudonym",
-                        "study_date",
-                        "modalities",
-                        "body_parts",
-                        "patient_age",
-                        "patient_sex",
-                        "study_description",
-                    ],
-                    "sort": [["study_date", "desc"]],
+                    "columns": columns,
+                    "sort": [[time_field, "desc"]],
                     "version": 1,
                     "kibanaSavedObjectMeta": {"searchSourceJSON": source(query=query)},
                 },
-                "references": index_ref(),
+                "references": index_ref(pattern),
                 "migrationVersion": {"search": "7.9.3"},
             }
         )
@@ -309,7 +414,10 @@ def objects() -> list[dict[str, Any]]:
         ("scoutoss-vis-modality", 0, 7, 24, 14),
         ("scoutoss-vis-age", 24, 14, 24, 14),
         ("scoutoss-vis-bodypart", 0, 21, 24, 14),
-        ("scoutoss-search-all", 0, 35, 48, 16),
+        ("scoutoss-vis-diagnosis", 24, 28, 24, 14),
+        ("scoutoss-vis-diagnosis-codes", 0, 35, 24, 16),
+        ("scoutoss-search-diagnoses", 24, 42, 24, 16),
+        ("scoutoss-search-all", 0, 58, 48, 16),
     ]
     panels, refs = [], []
     for i, (oid, x, y, w, h) in enumerate(layout):
@@ -336,7 +444,7 @@ def objects() -> list[dict[str, Any]]:
             "attributes": {
                 "title": "ScoutOSS — Cohort overview",
                 "description": "Patient and study counts, modality, sex, age and body-part distributions "
-                "over de-identified imaging metadata.",
+                "over de-identified imaging metadata, with diagnoses from the EHR feed.",
                 "panelsJSON": json.dumps(panels),
                 "optionsJSON": json.dumps({"hidePanelTitles": False, "useMargins": True}),
                 "version": 1,
